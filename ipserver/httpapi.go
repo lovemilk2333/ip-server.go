@@ -285,13 +285,22 @@ func (s *HTTPServer) handleTest(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, p := range s.allow {
 		if p.Contains(peer) {
+			source := peer
+			if raw := strings.TrimSpace(r.URL.Query().Get("client_ip")); raw != "" {
+				simulated, parseErr := netip.ParseAddr(raw)
+				if parseErr != nil {
+					writeAPIError(w, http.StatusBadRequest, "invalid client_ip address")
+					return
+				}
+				source = simulated.Unmap()
+			}
 			target, parseErr := netip.ParseAddr(r.PathValue("ip"))
 			if parseErr != nil {
 				logger.WarnContext(r.Context(), "invalid IP address", "ip", r.PathValue("ip"), "err", parseErr)
 				writeAPIError(w, 400, "invalid IP address")
 				return
 			}
-			s.lookupAndWrite(w, r, target.Unmap(), peer, true)
+			s.lookupAndWrite(w, r, target.Unmap(), source, true)
 			return
 		}
 	}
@@ -370,8 +379,22 @@ func (s *HTTPServer) lookupAndWrite(w http.ResponseWriter, r *http.Request, targ
 		return
 	}
 	lookupInfo := info
+	var beforeRules map[string]any
+	if diagnostic {
+		initialNames, namesErr := localizedNames(r.Context(), lookupInfo, lang, s.config.Geo.DefaultLang, s.config.Geo.FallbackLang)
+		if namesErr != nil {
+			writeAPIError(w, http.StatusBadGateway, "geolocation lookup failed")
+			return
+		}
+		beforeRules = geoDisplayState(responseMap(lookupInfo, initialNames))
+	}
 	geo := geoExpression(r.Context(), lang, s.config.Geo.DefaultLang, s.config.Geo.FallbackLang)
-	info = applyRulesWithGeo(info, source, target, s.config.RuleSet, geo)
+	diagnostics := &ruleDiagnostics{}
+	var trace *ruleDiagnostics
+	if diagnostic {
+		trace = diagnostics
+	}
+	info = applyRulesWithGeoTrace(info, source, target, s.config.RuleSet, geo, trace)
 	names, err := localizedNames(r.Context(), info, lang, s.config.Geo.DefaultLang, s.config.Geo.FallbackLang)
 	if err != nil {
 		logContext := WithTarget(r.Context(), NewIPAddr(target, GeoIPResolve))
@@ -379,10 +402,13 @@ func (s *HTTPServer) lookupAndWrite(w http.ResponseWriter, r *http.Request, targ
 		writeAPIError(w, 502, "geolocation lookup failed")
 		return
 	}
-	applyOverwriteRules(r.Context(), info, lookupInfo, source, target, lang, s.config.Geo.DefaultLang, s.config.Geo.FallbackLang, geo, s.config.RuleSet, &names)
+	applyOverwriteRulesTrace(r.Context(), info, lookupInfo, source, target, lang, s.config.Geo.DefaultLang, s.config.Geo.FallbackLang, geo, s.config.RuleSet, &names, trace)
 	response := responseMap(info, names)
 	if diagnostic {
-		response["cacheHit"] = hit
+		response["cache_hit"] = hit
+		response["client_ip"] = source.String()
+		response["matched_rules"] = diagnostics.inConfigOrder(s.config.RuleSet)
+		response["replace_state"] = map[string]any{"before": beforeRules, "after": geoDisplayState(response)}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -592,7 +618,47 @@ func applyRulesWithGeo(info upstream.IPInfo, source, target netip.Addr, rules *P
 	return applyRulesWithResolverAndGeo(info, source, target, rules, GeoIPResolve, geo)
 }
 
+type ruleDiagnostics struct {
+	MatchedRules []string
+	seen         map[string]bool
+}
+
+func (trace *ruleDiagnostics) matched(name string) {
+	if trace == nil {
+		return
+	}
+	if trace.seen == nil {
+		trace.seen = make(map[string]bool)
+	}
+	if !trace.seen[name] {
+		trace.seen[name] = true
+		trace.MatchedRules = append(trace.MatchedRules, name)
+	}
+}
+
+func (trace *ruleDiagnostics) inConfigOrder(rules *ParsedRules) []string {
+	if trace == nil || rules == nil {
+		return []string{}
+	}
+	ordered := make([]string, 0, len(trace.MatchedRules))
+	for i := range rules.Rules {
+		name := rules.Rules[i].Name
+		if trace.seen[name] {
+			ordered = append(ordered, name)
+		}
+	}
+	return ordered
+}
+
+func applyRulesWithGeoTrace(info upstream.IPInfo, source, target netip.Addr, rules *ParsedRules, geo GeoExpr, trace *ruleDiagnostics) upstream.IPInfo {
+	return applyRulesWithResolverAndGeoTrace(info, source, target, rules, GeoIPResolve, geo, trace)
+}
+
 func applyRulesWithResolverAndGeo(info upstream.IPInfo, source, target netip.Addr, rules *ParsedRules, resolve GeoResolver, geo GeoExpr) upstream.IPInfo {
+	return applyRulesWithResolverAndGeoTrace(info, source, target, rules, resolve, geo, nil)
+}
+
+func applyRulesWithResolverAndGeoTrace(info upstream.IPInfo, source, target netip.Addr, rules *ParsedRules, resolve GeoResolver, geo GeoExpr, trace *ruleDiagnostics) upstream.IPInfo {
 	if rules == nil {
 		return info
 	}
@@ -606,6 +672,7 @@ func applyRulesWithResolverAndGeo(info upstream.IPInfo, source, target netip.Add
 		logger.Warn("geo rules pre-match failed", "err", err)
 	}
 	if err := rules.PostMatch(bits, src, dst, func(rule *ParsedRule) error {
+		trace.matched(rule.Name)
 		logger.Debug("geo replacement rule matched", "rule", rule.Name, "pre_match", rule.PreMatch, "post_match", rule.PostMatch)
 		for _, action := range rule.Actions {
 			if action.Type != ACTION_REPLACE {
@@ -908,10 +975,18 @@ func rowNameFallback(row map[string]string, langs ...string) string {
 }
 
 func applyOverwriteRules(ctx context.Context, info, lookupInfo upstream.IPInfo, source, target netip.Addr, lang, defaultLang, fallbackLang string, geo GeoExpr, rules *ParsedRules, names *localizedIPNames) {
-	applyOverwriteRulesWithResolver(ctx, info, lookupInfo, source, target, lang, defaultLang, fallbackLang, geo, rules, names, GeoIPResolve)
+	applyOverwriteRulesTrace(ctx, info, lookupInfo, source, target, lang, defaultLang, fallbackLang, geo, rules, names, nil)
+}
+
+func applyOverwriteRulesTrace(ctx context.Context, info, lookupInfo upstream.IPInfo, source, target netip.Addr, lang, defaultLang, fallbackLang string, geo GeoExpr, rules *ParsedRules, names *localizedIPNames, trace *ruleDiagnostics) {
+	applyOverwriteRulesWithResolverTrace(ctx, info, lookupInfo, source, target, lang, defaultLang, fallbackLang, geo, rules, names, GeoIPResolve, trace)
 }
 
 func applyOverwriteRulesWithResolver(ctx context.Context, info, lookupInfo upstream.IPInfo, source, target netip.Addr, lang, defaultLang, fallbackLang string, geo GeoExpr, rules *ParsedRules, names *localizedIPNames, resolve GeoResolver) {
+	applyOverwriteRulesWithResolverTrace(ctx, info, lookupInfo, source, target, lang, defaultLang, fallbackLang, geo, rules, names, resolve, nil)
+}
+
+func applyOverwriteRulesWithResolverTrace(ctx context.Context, info, lookupInfo upstream.IPInfo, source, target netip.Addr, lang, defaultLang, fallbackLang string, geo GeoExpr, rules *ParsedRules, names *localizedIPNames, resolve GeoResolver, trace *ruleDiagnostics) {
 	if rules == nil || names == nil {
 		return
 	}
@@ -940,6 +1015,7 @@ func applyOverwriteRulesWithResolver(ctx context.Context, info, lookupInfo upstr
 		logger.Warn("geo rules pre-match failed", "err", err)
 	}
 	if err := rules.PostMatch(bits, src, dst, func(rule *ParsedRule) error {
+		trace.matched(rule.Name)
 		logger.Debug("geo overwrite rule matched", "rule", rule.Name, "pre_match", rule.PreMatch, "post_match", rule.PostMatch)
 		for _, action := range rule.Actions {
 			if action.Type != ACTION_OVERWRITE {
@@ -1108,6 +1184,16 @@ func responseMap(info upstream.IPInfo, names localizedIPNames) map[string]any {
 		response["query"] = info.IP.String()
 	}
 	return response
+}
+
+func geoDisplayState(response map[string]any) map[string]any {
+	state := make(map[string]any)
+	for _, key := range []string{"isocode", "country", "region", "region_code", "city", "city_code"} {
+		if value, ok := response[key]; ok {
+			state[key] = value
+		}
+	}
+	return state
 }
 func writeAPIError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

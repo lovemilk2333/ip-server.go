@@ -10,7 +10,7 @@ Download the GeoIP database used to identify the request peer's country for geo 
 curl -Lo geoip.db https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db
 ```
 
-Download the GeoData SQL release file [geo-all.sql](../../release/tag/geo-all.sql), then create the SQLite database:
+Download the GeoData SQL release file from the [geo-all.sql v1 release](https://github.com/lovemilk2333/ip-server.go/releases/tag/geo-all.sql-v1), then create the SQLite database:
 
 ```sh
 sqlite3 geo.db < geo-all.sql
@@ -72,7 +72,7 @@ docker run --rm -p 8080:8080 \
 
 The example config must use `/app/geo.db` and `/app/geoip.db` as its `database` paths for those mounts.
 
-The default listen address is `:8080`. Cache settings default to a 10-minute TTL and 10,000 entries. `GET /test/{ip}` is restricted to loopback peers by default; configure `server.test-allows` to permit other test clients. See [docs.md](docs.md) for ordered provider arrays, mappings, routes, request examples, and rate limits.
+The default listen address is `:8080`. Cache settings default to a 10-minute TTL and 10,000 entries. `GET /test/{ip}` is restricted to loopback peers by default; configure `server.test-allows` to permit other test clients. It accepts `client_ip` to simulate the source IP for rule evaluation and returns matched rule names plus before/after geo state. See [docs.md](docs.md) for ordered provider arrays, mappings, routes, request examples, and rate limits.
 
 ## Localized geo names
 
@@ -117,3 +117,11 @@ geo:
 `$`-prefixed values use the `expr` language. These rules remap Indian subdivisions and localize the configured China regions.
 
 Forwarded client headers are ignored unless the socket peer matches a CIDR in `server.proxy-allows` and the header is listed in `server.proxy-headers`. See [docs.md](docs.md) for details.
+
+To exercise rules with a simulated source IP while calling from an allowed test peer:
+
+```sh
+curl 'http://127.0.0.1:8080/test/1.1.1.1?client_ip=203.0.113.7'
+```
+
+The response includes `matched_rules` and `replace_state.before` / `replace_state.after` so you can inspect the applied geo rules and resulting location fields. The simulated address affects rule evaluation only.

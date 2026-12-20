@@ -74,8 +74,8 @@ func TestTestEndpointChecksPeerBeforeLookupAndCaches(t *testing.T) {
 		if body["status"] != true || body["code"] != float64(0) {
 			t.Fatalf("request %d response envelope=%v, want status=true code=0", index, body)
 		}
-		if body["cacheHit"] != wantHit {
-			t.Fatalf("request %d cacheHit=%v, want %v", index, body["cacheHit"], wantHit)
+		if body["cache_hit"] != wantHit {
+			t.Fatalf("request %d cache_hit=%v, want %v", index, body["cache_hit"], wantHit)
 		}
 		if body["query"] != "1.1.1.1" {
 			t.Fatalf("request %d query=%v", index, body["query"])
@@ -83,6 +83,52 @@ func TestTestEndpointChecksPeerBeforeLookupAndCaches(t *testing.T) {
 	}
 	if api.count != 1 {
 		t.Fatalf("upstream calls=%d, want 1", api.count)
+	}
+}
+
+func TestTestEndpointCanSimulateClientIPAndReportsRuleState(t *testing.T) {
+	config, err := NewConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &handlerTestAPI{}
+	config.Upstream.API = api
+	config.Upstream.TimeoutExpr = "2"
+	config.Server.TestAllow = []string{"127.0.0.0/8"}
+	config.RuleSet = newParsedRules([]ParsedRule{{Rule: &Rule{Name: "test-region", Actions: []Action{{Type: ACTION_REPLACE, Value: map[Key]any{"region_code": "XZ"}}}}}})
+	handler, err := NewHTTPHandler(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/test/1.1.1.1?client_ip=203.0.113.7", nil)
+	request.RemoteAddr = "127.0.0.1:1234"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["client_ip"] != "203.0.113.7" {
+		t.Fatalf("client_ip=%v, want simulated IP", body["client_ip"])
+	}
+	if body["region_code"] != "XZ" {
+		t.Fatalf("region_code=%v, want rule replacement", body["region_code"])
+	}
+	rules, ok := body["matched_rules"].([]any)
+	if !ok || len(rules) != 1 || rules[0] != "test-region" {
+		t.Fatalf("matched_rules=%v, want [test-region]", body["matched_rules"])
+	}
+	state, ok := body["replace_state"].(map[string]any)
+	if !ok {
+		t.Fatalf("replace_state=%v, want object", body["replace_state"])
+	}
+	before, _ := state["before"].(map[string]any)
+	after, _ := state["after"].(map[string]any)
+	if before["region_code"] != "XX" || after["region_code"] != "XZ" {
+		t.Fatalf("replace_state=%v, want normalized XX before and XZ after", state)
 	}
 }
 

@@ -12,7 +12,7 @@ This document describes the behavior implemented by the server. `IPInfo` is the 
 | `GET /geo/{isocode}/{region}` | Return a localized region name, accepting the subdivision code or its English name. | Public |
 | `GET /geo/{isocode}/{region}/{city}` | Return a localized city name within the selected region. | Public |
 | `GET /{addr}` | Redirect a valid IP address to `/ipinfo/{addr}`. Other one-segment paths return JSON 404. | Public |
-| `GET /test/{ip}` | Run the same lookup and rule pipeline and include cache status. | Peer-IP allowlist |
+| `GET /test/{ip}` | Run the same lookup and rule pipeline and include cache and rule diagnostics. | Peer-IP allowlist |
 
 Explicit addresses use `net/netip`; invalid addresses return HTTP 400. `/ipinfo` uses the socket peer by default. Forwarded addresses are considered only when the socket peer matches a CIDR in `server.proxy-allows` and the header is listed in `server.proxy-headers`. Both settings default to empty, so forwarding is disabled by default. For comma-separated `X-Forwarded-For` values, the server walks from the trusted socket peer inward and selects the first address outside the trusted ranges. Malformed forwarded values return HTTP 400. The test route checks the resolved client peer against `server.test-allows` before parsing the target or accessing cache, rules, or providers. Its default allowlist is `127.0.0.0/8`; configuring `test-allows` replaces that default. A denied peer receives HTTP 403.
 
@@ -47,19 +47,20 @@ curl http://127.0.0.1:8080/ipinfo/1.1.1.1
 
 ### Exercise rules and cache
 
-`GET /test/{ip}` uses the same lookup, cache, and geo replacement pipeline as the public routes, then adds `cacheHit` to the response. The first successful lookup for an uncached address returns `false`; a repeat within the cache TTL returns `true`. Authorization is checked before parsing the target or doing lookup work. A peer outside the allowlist receives HTTP 403.
+`GET /test/{ip}` uses the same lookup, cache, and geo replacement pipeline as the public routes. It adds `cache_hit`, the resolved `client_ip` used by rule expressions, `matched_rules`, and `replace_state` to the response. `replace_state.before` and `.after` contain the country, region, city, and code fields immediately before and after geo rules. Matched rule names are returned once each in configuration order. The first successful lookup for an uncached address returns `cache_hit: false`; a repeat within the cache TTL returns `true`. Authorization is checked before parsing the target or any simulated client IP. A peer outside the allowlist receives HTTP 403.
 
 ```sh
 curl http://127.0.0.1:8080/test/1.1.1.1
+curl 'http://127.0.0.1:8080/test/1.1.1.1?client_ip=203.0.113.7'
 ```
 
-The test endpoint is controlled by `server.test-allows`; by default only peers in `127.0.0.0/8` are allowed. Setting this option replaces the default list. For example, add a trusted test host's CIDR to allow remote test calls. The endpoint reports cache status after the same replacement rules have been applied.
+The optional `client_ip` parameter simulates the client IP seen by `src` in geo rules. It changes only rule evaluation; the test caller still must pass `server.test-allows`, and the target address in the path is still the IP sent to the upstream lookup. By default only test callers in `127.0.0.0/8` are allowed. Setting `server.test-allows` replaces that default list.
 
 ## Cache and lookup order
 
 The cache is an in-memory, process-local, bounded LRU keyed by normalized target IP. Defaults are a 10-minute TTL and 10,000 entries; configure them with `server.cache-ttl` and `server.cache-size`. Expired entries are removed on access or while evicting. Only successful upstream `IPInfo` results are cached. The cache stores defensive copies, so per-request rules cannot mutate cached data.
 
-For each request, the server checks the cache first. On a miss it selects an upstream provider and fetches the target. The result is cached before geo replacement rules run. The server then evaluates source-dependent rules against a request-local copy and writes the response. This means different callers can receive different rule replacements while sharing the same upstream cache entry. `/test/{ip}` includes `cacheHit: true|false`; public routes do not expose cache status.
+For each request, the server checks the cache first. On a miss it selects an upstream provider and fetches the target. The result is cached before geo replacement rules run. The server then evaluates source-dependent rules against a request-local copy and writes the response. This means different callers can receive different rule replacements while sharing the same upstream cache entry. `/test/{ip}` includes `cache_hit: true|false`; public routes do not expose cache status.
 
 The lookup timeout is configured with `upstream.timeout` (seconds or a duration expression). It bounds provider-limit waiting and the outgoing HTTP request. A timeout or provider error returns 502 and is not cached.
 
