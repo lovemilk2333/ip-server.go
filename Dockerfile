@@ -1,6 +1,7 @@
 # Build a static Linux binary, then copy only the runtime files it needs.
 FROM golang:1.27.5-alpine AS build
 WORKDIR /src
+RUN apk add --no-cache tzdata
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
